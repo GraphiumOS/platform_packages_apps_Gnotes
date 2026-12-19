@@ -1,0 +1,117 @@
+// GraphiumOS Gnotes (com.graphium.notes), built from source.
+// Soong port of Open Notes (https://github.com/Fandroid745/Open-notes, GPL-3.0, v1.4.2),
+// re-packaged as com.graphium.notes like the other G* apps. Included by
+// vendor/graphium/config/common.mk.
+//
+// Differences from the Gradle build:
+// - androidx.core:core-splashscreen, which AOSP doesn't have: src/androidx/core/splashscreen
+//   is a small stand-in over the platform splash screen.
+// - Coil, which AOSP doesn't have: src/com/graphium/notes/util/AsyncImage.kt decodes the file.
+// - MaterialKolor, built from source in libs/materialkolor (Apache-2.0); only the color scheme
+//   generation is kept; colormath (not in AOSP) is replaced by androidx ColorUtils in
+//   ktx/Color.kt, and the ImageBitmap helpers are dropped.
+// - BuildConfig is generated ahead of time, in src_gen/ (fdroid flavour).
+// - The locale config AGP generates is res/xml/locales_config.xml.
+
+package {
+    default_applicable_licenses: ["packages_apps_Gnotes_license"],
+}
+
+license {
+    name: "packages_apps_Gnotes_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-GPL-3.0-only",
+        "SPDX-license-identifier-Apache-2.0",
+        "SPDX-license-identifier-OFL-1.1",
+    ],
+    license_text: [
+        "LICENSE",
+        "OFL-1.1.txt",
+        "libs/materialkolor/LICENSE",
+    ],
+}
+
+java_library {
+    name: "Gnotes-materialkolor",
+    srcs: [
+        "libs/materialkolor/src/mcu/**/*.kt",
+        "libs/materialkolor/src/kolor/**/*.kt",
+    ],
+    static_libs: [
+        "androidx.compose.runtime_runtime",
+        "androidx.compose.ui_ui-graphics",
+        "androidx.compose.material3_material3",
+        "androidx.compose.animation_animation-core",
+        "androidx.compose.foundation_foundation",
+        "androidx.core_core",
+    ],
+    sdk_version: "current",
+    min_sdk_version: "26",
+}
+
+// androidx.hilt:hilt-compiler, which generates the @HiltWorker factories.
+java_plugin {
+    name: "Gnotes-hilt-work-compiler",
+    static_libs: ["androidx.hilt_hilt-compiler"],
+    processor_class: "androidx.hilt.AndroidXHiltProcessor",
+}
+
+android_app {
+    name: "Gnotes",
+    srcs: [
+        "src/**/*.kt",
+        "src/**/*.java",
+        "src_gen/**/*.java",
+    ],
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+
+    sdk_version: "current",
+    min_sdk_version: "26",
+    target_sdk_version: "36",
+    product_specific: true,
+
+    kotlin_plugins: ["kotlin-serialize-compiler-plugin"],
+    kotlincflags: ["-Xannotation-default-target=param-property"],
+    plugins: [
+        "androidx.room_room-compiler-plugin",
+        "Gnotes-hilt-work-compiler",
+    ],
+
+    // Same as the Android Studio build, which minifies; kept off like the other G* apps.
+    optimize: {
+        enabled: false,
+    },
+
+    static_libs: [
+        "Gnotes-materialkolor",
+        "androidx.activity_activity-compose",
+        "androidx.appcompat_appcompat",
+        "androidx.biometric_biometric",
+        "androidx.compose.foundation_foundation",
+        "androidx.compose.material3_material3",
+        "androidx.compose.material_material",
+        "androidx.compose.material_material-icons-extended",
+        "androidx.compose.runtime_runtime",
+        "androidx.compose.ui_ui",
+        "androidx.compose.ui_ui-tooling-preview",
+        "androidx.core_core-ktx",
+        "androidx.datastore_datastore-core",
+        "androidx.datastore_datastore-preferences",
+        "androidx.glance_glance-appwidget",
+        "androidx.glance_glance-material3",
+        "androidx.hilt_hilt-navigation-compose",
+        "androidx.hilt_hilt-work",
+        "androidx.lifecycle_lifecycle-runtime-ktx",
+        "androidx.lifecycle_lifecycle-viewmodel-compose",
+        "androidx.navigation_navigation-compose",
+        "androidx.room_room-ktx",
+        "androidx.room_room-runtime",
+        "androidx.work_work-runtime-ktx",
+        "com.google.android.material_material",
+        "hilt_android",
+        "kotlinx-coroutines-android",
+        "kotlinx_serialization_json",
+    ],
+}

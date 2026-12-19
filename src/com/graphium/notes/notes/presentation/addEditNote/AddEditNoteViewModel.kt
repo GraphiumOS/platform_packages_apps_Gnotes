@@ -1,0 +1,406 @@
+/*
+ *
+ *  *  Copyright (c) 2026 Dhanush Sugganahalli <dhanush41230@gmail.com>
+ *  *
+ *  *  This program is free software; you can redistribute it and/or modify it under
+ *  *  the terms of the GNU General Public License as published by the Free Software
+ *  *  Foundation; either version 3 of the License, or (at your option) any later
+ *  *  version.
+ *  *
+ *  *  This program is distributed in the hope that it will be useful, but WITHOUT ANY
+ *  *  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ *  *  PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ *  *
+ *  *  You should have received a copy of the GNU General Public License along with
+ *  *  this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ */
+
+package com.graphium.notes.notes.presentation.addEditNote
+
+import android.app.Application
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.toArgb
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import com.graphium.notes.R
+import com.graphium.notes.notes.data.repository.FileHandler
+import com.graphium.notes.notes.domain.model.Note
+import com.graphium.notes.notes.domain.usecase.NoteUseCases
+import com.graphium.notes.notes.presentation.reminder.ReminderWorker
+import com.graphium.notes.ui.theme.NoteColorPalette
+import com.graphium.notes.ui.theme.autoNoteColor
+import com.graphium.notes.ui.theme.isDefaultNoteColor
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import java.util.Calendar
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+
+@HiltViewModel
+class AddEditNoteViewModel
+    @Inject
+    constructor(
+        private val noteUseCases: NoteUseCases,
+        private val fileHandler: FileHandler,
+        private val savedStateHandle: SavedStateHandle,
+        private val application: Application,
+    ) : ViewModel() {
+        private val _noteTitle =
+            mutableStateOf(
+                NoteTextFieldState(
+                    text = savedStateHandle.get<String>("title") ?: "",
+                    hint = R.string.enter_title_hint,
+                ),
+            )
+        val noteTitle: State<NoteTextFieldState> = _noteTitle
+
+        private val _noteContent =
+            mutableStateOf(
+                NoteTextFieldState(
+                    text = savedStateHandle.get<String>("content") ?: "",
+                    hint = R.string.enter_content_hint,
+                ),
+            )
+        val noteContent: State<NoteTextFieldState> = _noteContent
+
+        // A note nobody colored gets one color of the palette, picked by this seed (the note's
+        // id, or a random number for a new note) in the theme's palette: see applyDefaultColor.
+        private var autoColorSeed: Int =
+            savedStateHandle.get<Int>("colorSeed") ?: kotlin.random.Random.nextInt().also {
+                savedStateHandle["colorSeed"] = it
+            }
+        private var colorIsAuto: Boolean =
+            savedStateHandle.get<Int>("color")?.let { isDefaultNoteColor(it) } ?: true
+
+        private val _noteColor =
+            mutableIntStateOf(
+                savedStateHandle.get<Int>("color") ?: autoNoteColor(autoColorSeed, false).toArgb(),
+            )
+        val noteColor: State<Int> = _noteColor
+
+        private val _noteTimestamp = mutableStateOf<Long?>(null)
+        val noteTimestamp: State<Long?> = _noteTimestamp
+
+        private val _noteReminderTime = mutableStateOf<Long?>(null)
+        val noteReminderTime: State<Long?> = _noteReminderTime
+
+        private val _noteRepeatInterval = mutableStateOf<Long?>(null)
+        val noteRepeatInterval: State<Long?> = _noteRepeatInterval
+
+        private val _noteRepeatUnit = mutableStateOf<String?>(null)
+        val noteRepeatUnit: State<String?> = _noteRepeatUnit
+
+        private val _eventFlow = MutableSharedFlow<UiEvent>()
+        val eventFlow = _eventFlow.asSharedFlow()
+
+        private var currentNoteId: Int? = null
+        private var currentIsPinned: Boolean = false
+        private var autoSaveJob: Job? = null
+
+        // Track if reminder was manually changed in this session to prevent overwrite from DB fetch
+        private var isReminderDirty = false
+
+        private fun triggerAutoSave() {
+            autoSaveJob?.cancel()
+            autoSaveJob =
+                viewModelScope.launch {
+                    delay(1000L)
+                    saveNoteInternal()
+                }
+        }
+
+        private fun scheduleReminderWork(
+            noteId: Int,
+            triggerTime: Long,
+            repeatInterval: Long? = null,
+            repeatUnit: String? = null,
+        ) {
+            val now = System.currentTimeMillis()
+            val delay = (triggerTime - now).coerceAtLeast(1000L)
+
+            val data =
+                Data
+                    .Builder()
+                    .putInt("NOTE_ID", noteId)
+                    .putString("NOTE_TITLE", noteTitle.value.text.takeIf { it.isNotBlank() } ?: "Reminder")
+                    .putString("NOTE_CONTENT", noteContent.value.text.takeIf { it.isNotBlank() } ?: "Open note to view details")
+                    .putLong("REMINDER_TIME", triggerTime)
+
+            repeatInterval?.let { data.putLong("REPEAT_INTERVAL", it) }
+            repeatUnit?.let { data.putString("REPEAT_UNIT", it) }
+
+            val workRequest =
+                OneTimeWorkRequestBuilder<ReminderWorker>()
+                    .setInitialDelay(delay, TimeUnit.MILLISECONDS)
+                    .setInputData(data.build())
+                    .build()
+
+            WorkManager.getInstance(application).enqueueUniqueWork(
+                "reminder_work_$noteId",
+                ExistingWorkPolicy.REPLACE,
+                workRequest,
+            )
+        }
+
+        private fun calculateNextTriggerTime(
+            currentTime: Long,
+            interval: Long,
+            unit: String,
+        ): Long {
+            val calendar = Calendar.getInstance().apply { timeInMillis = currentTime }
+            val now = System.currentTimeMillis()
+
+            var safetyBreak = 0
+            while (calendar.timeInMillis <= now && safetyBreak < 100) {
+                when (unit) {
+                    "MINUTES" -> calendar.add(Calendar.MINUTE, interval.toInt())
+                    "HOURS" -> calendar.add(Calendar.HOUR_OF_DAY, interval.toInt())
+                    "DAYS" -> calendar.add(Calendar.DAY_OF_YEAR, interval.toInt())
+                    "WEEKS" -> calendar.add(Calendar.WEEK_OF_YEAR, interval.toInt())
+                    "MONTHS" -> calendar.add(Calendar.MONTH, interval.toInt())
+                    "YEARS" -> calendar.add(Calendar.YEAR, interval.toInt())
+                    else -> {
+                        calendar.add(Calendar.DAY_OF_YEAR, interval.toInt())
+                        break
+                    }
+                }
+                safetyBreak++
+            }
+            return calendar.timeInMillis
+        }
+
+        private fun cancelReminderWork(noteId: Int) {
+            WorkManager.getInstance(application).cancelUniqueWork("reminder_work_$noteId")
+        }
+
+        private suspend fun saveNoteInternal(): Int? {
+            val title = noteTitle.value.text
+            val content = noteContent.value.text
+            if (title.isBlank() && content.isBlank()) {
+                return null
+            }
+            try {
+                // FIX: Stop overwriting the creation timestamp
+                val now = System.currentTimeMillis()
+                val createdAt = _noteTimestamp.value ?: now
+
+                // If reminder hasn't been changed manually, check if worker updated it in DB
+                var reminderTime = noteReminderTime.value
+                var repeatInterval = noteRepeatInterval.value
+                var repeatUnit = noteRepeatUnit.value
+
+                if (!isReminderDirty && currentNoteId != null) {
+                    noteUseCases.getNote(currentNoteId!!)?.let { dbNote ->
+                        if (dbNote.reminderTime != reminderTime) {
+                            reminderTime = dbNote.reminderTime
+                            repeatInterval = dbNote.repeatInterval
+                            repeatUnit = dbNote.repeatUnit
+
+                            // Update UI state to match DB
+                            _noteReminderTime.value = reminderTime
+                            _noteRepeatInterval.value = repeatInterval
+                            _noteRepeatUnit.value = repeatUnit
+                        }
+                    }
+                }
+
+                val note =
+                    Note(
+                        title = title,
+                        content = content,
+                        color = noteColor.value,
+                        createdAt = createdAt,
+                        updatedAt = now,
+                        isPinned = currentIsPinned,
+                        reminderTime = reminderTime,
+                        repeatInterval = repeatInterval,
+                        repeatUnit = repeatUnit,
+                        id = currentNoteId,
+                    )
+                val insertedId = noteUseCases.addNote(note)
+                if (currentNoteId == null) {
+                    currentNoteId = insertedId
+                    _noteTimestamp.value = createdAt
+                }
+
+                isReminderDirty = false
+                return insertedId
+            } catch (e: Exception) {
+                e.printStackTrace()
+                return null
+            }
+        }
+
+        init {
+            savedStateHandle.get<Int>("noteId")?.let { noteId ->
+                if (noteId != -1) {
+                    viewModelScope.launch {
+                        noteUseCases.getNote(noteId)?.also { note ->
+                            currentNoteId = note.id
+                            note.id?.let { autoColorSeed = it }
+                            currentIsPinned = note.isPinned
+                            _noteTimestamp.value = note.createdAt
+                            _noteReminderTime.value = note.reminderTime
+                            _noteRepeatInterval.value = note.repeatInterval
+                            _noteRepeatUnit.value = note.repeatUnit
+                            if (savedStateHandle.get<String>("title") == null) {
+                                _noteTitle.value =
+                                    noteTitle.value.copy(
+                                        text = note.title,
+                                        isHintVisible = false,
+                                    )
+                                _noteContent.value =
+                                    _noteContent.value.copy(
+                                        text = note.content,
+                                        isHintVisible = false,
+                                    )
+
+                                if (savedStateHandle.get<Int>("color") == null) {
+                                    // A default color is replaced by the one the list shows.
+                                    colorIsAuto = isDefaultNoteColor(note.color)
+                                    _noteColor.intValue = note.color
+                                }
+
+                                savedStateHandle["title"] = note.title
+                                savedStateHandle["content"] = note.content
+                                savedStateHandle["color"] = note.color
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun applyDefaultColor(isDarkTheme: Boolean) {
+            if (colorIsAuto) {
+                _noteColor.intValue = autoNoteColor(autoColorSeed, isDarkTheme).toArgb()
+            }
+        }
+
+        fun onEvent(event: AddEditNoteEvent) {
+            when (event) {
+                is AddEditNoteEvent.EnteredTitle -> {
+                    _noteTitle.value = noteTitle.value.copy(text = event.value)
+                    savedStateHandle["title"] = event.value
+                    triggerAutoSave()
+                }
+                is AddEditNoteEvent.ChangeTitleFocus -> {
+                    _noteTitle.value =
+                        noteTitle.value.copy(
+                            isHintVisible = !event.focusState.isFocused && _noteTitle.value.text.isBlank(),
+                        )
+                }
+                is AddEditNoteEvent.EnteredContent -> {
+                    _noteContent.value = _noteContent.value.copy(text = event.value)
+                    savedStateHandle["content"] = event.value
+                    triggerAutoSave()
+                }
+                is AddEditNoteEvent.ChangeColor -> {
+                    colorIsAuto = false
+                    _noteColor.intValue = event.color
+                    savedStateHandle["color"] = event.color
+                    triggerAutoSave()
+                }
+                is AddEditNoteEvent.SaveNote -> {
+                    autoSaveJob?.cancel()
+                    viewModelScope.launch {
+                        if (noteTitle.value.text.isBlank() && noteContent.value.text.isBlank()) {
+                            _eventFlow.emit(UiEvent.SavedNote)
+                            return@launch
+                        }
+                        val resultId = saveNoteInternal()
+                        if (resultId != null) {
+                            _eventFlow.emit(UiEvent.SavedNote)
+                        } else {
+                            _eventFlow.emit(
+                                UiEvent.ShowSnackbar(
+                                    messageResId = R.string.error_save_note,
+                                ),
+                            )
+                        }
+                    }
+                }
+                is AddEditNoteEvent.ChangeContentFocus -> {
+                    _noteContent.value =
+                        _noteContent.value.copy(
+                            isHintVisible = !event.focusState.isFocused && _noteContent.value.text.isBlank(),
+                        )
+                }
+                is AddEditNoteEvent.InsertImage -> {
+                    viewModelScope.launch {
+                        try {
+                            val localPath = fileHandler.saveImageToInternalStorage(event.uriString)
+                            if (localPath != null) {
+                                val currentText = _noteContent.value.text
+                                val newText =
+                                    if (currentText.isBlank()) {
+                                        "!($localPath)\n"
+                                    } else {
+                                        "$currentText\n\n!($localPath)\n"
+                                    }
+                                _noteContent.value = _noteContent.value.copy(text = newText)
+                                savedStateHandle["content"] = newText
+                            } else {
+                                _eventFlow.emit(UiEvent.ShowSnackbar(messageResId = R.string.error_insert_image))
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            _eventFlow.emit(UiEvent.ShowSnackbar(message = "Failed to insert image: ${e.message}"))
+                        }
+                    }
+                }
+                is AddEditNoteEvent.SetReminder -> {
+                    viewModelScope.launch {
+                        var finalTimestamp = event.timestamp
+                        val now = System.currentTimeMillis()
+
+                        if (finalTimestamp != null && finalTimestamp <= now) {
+                            if (event.repeatInterval != null && event.repeatInterval > 0 && event.repeatUnit != null) {
+                                finalTimestamp = calculateNextTriggerTime(finalTimestamp, event.repeatInterval, event.repeatUnit)
+                            }
+                        }
+
+                        _noteReminderTime.value = finalTimestamp
+                        _noteRepeatInterval.value = event.repeatInterval
+                        _noteRepeatUnit.value = event.repeatUnit
+
+                        isReminderDirty = true
+
+                        val noteId = saveNoteInternal()
+                        if (noteId != null) {
+                            if (finalTimestamp != null) {
+                                scheduleReminderWork(noteId, finalTimestamp, event.repeatInterval, event.repeatUnit)
+                                _eventFlow.emit(UiEvent.ShowSnackbar(messageResId = R.string.reminder_set_successfully))
+                            } else {
+                                cancelReminderWork(noteId)
+                                _eventFlow.emit(UiEvent.ShowSnackbar(messageResId = R.string.reminder_removed))
+                            }
+                        } else {
+                            _eventFlow.emit(UiEvent.ShowSnackbar(messageResId = R.string.error_invalid_note))
+                        }
+                    }
+                }
+            }
+        }
+
+        sealed class UiEvent {
+            data class ShowSnackbar(
+                val message: String? = null,
+                val messageResId: Int? = null,
+            ) : UiEvent()
+
+            object SavedNote : UiEvent()
+        }
+    }
